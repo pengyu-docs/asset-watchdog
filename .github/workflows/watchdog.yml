@@ -1,0 +1,101 @@
+name: watchdog
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  patrol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe assets
+        shell: bash
+        run: |
+          set -u
+          OUT=watchdog_out; mkdir -p "$OUT"
+          TS=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+          NAMES_A=(); CODES_A=(); OKS_A=()
+          # 目标表（全部为非敏感探活端点；判据=在役性，不涉及凭证）
+          NAMES=(tk_gateway magpie_engine agent2api us_node_panel hk_node_panel cn_node_tcp)
+          URLS=("http://43.135.143.17:18480/api/healthz" "http://43.135.143.17:18430/" "http://43.135.143.17:18465/" "http://43.135.143.17:2087/" "https://100jd.okdbo.com/" "106.54.218.57:39001")
+          KINDS=(http http http http http tcp)
+          EXPECTS=("200" "401" "30x" "<500" "<500" "open")
+
+          for i in "${!NAMES[@]}"; do
+            n="${NAMES[$i]}"; u="${URLS[$i]}"; k="${KINDS[$i]}"; e="${EXPECTS[$i]}"
+            code="000"; ok=false
+            if [ "$k" = "http" ]; then
+              body=$(mktemp)
+              code=$(curl -s -m 20 -o "$body" -w '%{http_code}' -A "asset-watchdog/1.0 (GHI-1 patrol)" "$u" 2>/dev/null)
+              rm -f "$body"
+              case "$e" in
+                "200")  [ "$code" = "200" ] && ok=true ;;
+                "401")  [ "$code" = "401" ] && ok=true ;;
+                "30x")  [[ "$code" =~ ^(301|302|303|307|308|401)$ ]] && ok=true ;;
+                "<500") [[ "$code" =~ ^[1-4] ]] && ok=true ;;
+              esac
+            else
+              if timeout 10 bash -c "echo > /dev/tcp/${u%%:*}/${u##*:}" 2>/dev/null; then
+                code="TCP_OPEN"; ok=true
+              else
+                code="TCP_FAIL"
+              fi
+            fi
+            NAMES_A+=("$n"); CODES_A+=("$code"); OKS_A+=("$ok")
+            echo "probe: $n => $code ok=$ok"
+          done
+
+          # JSON 摘要（布尔用小写 true/false）
+          {
+            echo '{'
+            echo "  \"run_at_utc\": \"$TS\","
+            echo "  \"runner\": \"github-actions ubuntu-latest (GHI-1 pengyu-docs)\","
+            echo "  \"repo\": \"pengyu-docs/asset-watchdog\","
+            echo '  "targets": ['
+            last=$((${#NAMES_A[@]} - 1))
+            for i in "${!NAMES_A[@]}"; do
+              sep=","; [ "$i" -eq "$last" ] && sep=""
+              h="false"; [ "${OKS_A[$i]}" = "true" ] && h="true"
+              printf '    {"name":"%s","code":"%s","healthy":%s}%s\n' "${NAMES_A[$i]}" "${CODES_A[$i]}" "$h" "$sep"
+            done
+            echo '  ]'
+            echo '}'
+          } > "$OUT/summary.json"
+
+          # Markdown 摘要
+          {
+            echo "# asset-watchdog 巡回报告 $TS"
+            echo ""
+            echo "| 目标 | 结果 | 健康 |"
+            echo "|---|---|---|"
+            for i in "${!NAMES_A[@]}"; do
+              printf '| %s | %s | %s |\n' "${NAMES_A[$i]}" "${CODES_A[$i]}" "${OKS_A[$i]}"
+            done
+          } > "$OUT/summary.md"
+          cat "$OUT/summary.json"
+
+      - name: Upload report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: watchdog-report
+          path: watchdog_out/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Gate on health
+        shell: bash
+        run: |
+          # 任一目标不健康 → run 红（连续 2 轮失败按纪律停手排查）
+          python3 - <<'EOF'
+          import json, sys
+          d = json.load(open('watchdog_out/summary.json'))
+          bad = [t['name'] for t in d['targets'] if not t['healthy']]
+          if bad:
+              print(f"::warning::unhealthy targets: {bad}")
+              sys.exit(1)
+          print("all targets healthy")
+          EOF
